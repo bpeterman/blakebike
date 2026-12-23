@@ -8,6 +8,9 @@ export type Profile = {
   maxHeartRateBpm: number;
   riderWeightKg: number;
   bikeWeightKg: number;
+  virtualElevationM: number;
+  rollingResistance: number;
+  trainerPowerAfterDrivetrain: boolean;
   weightUnit: "kg" | "lb";
   distanceUnit: "km" | "mi";
 };
@@ -411,6 +414,8 @@ export type Telemetry = {
   powerWatts: number;
   cadenceRpm: number | null;
   speedKph: number | null;
+  virtualSpeedKph?: number | null;
+  distanceSegment?: number;
   heartRateBpm: number | null;
   targetPowerWatts: number | null;
   /** Present on live samples from the devices hub; absent on recorded history. */
@@ -447,6 +452,7 @@ export type RunnerState =
       intervalElapsedSeconds: number;
       /** Distance ridden so far, from the same estimator as the saved ride. */
       distanceMeters: number;
+      virtualSpeedKph?: number | null;
       /** Target sent to the trainer right now (after bias and any override). */
       targetPowerWatts: number | null;
       /** What the workout plan asks for, before bias/override; null on free ride. */
@@ -477,6 +483,7 @@ export type RunnerState =
       intervalIndex: number;
       intervalElapsedSeconds: number;
       distanceMeters: number;
+      virtualSpeedKph?: number | null;
       targetPowerWatts: number | null;
       plannedTargetWatts: number | null;
       manualErg: boolean;
@@ -732,6 +739,14 @@ export const describeTrainingSync = (result: TrainingSyncResult): string => {
 export const zoneIndex = (value: number, zones: readonly ZoneDefinition[]): number =>
   zones.findIndex((zone) => zone.upperBound === null || value <= zone.upperBound);
 
+type SampleTime = Pick<Telemetry, "timestampMs" | "distanceSegment">;
+
+const activeStepMs = (start: SampleTime, end: SampleTime, maxGapMs: number): number => {
+  const durationMs = end.timestampMs - start.timestampMs;
+  return (start.distanceSegment ?? 0) === (end.distanceSegment ?? 0) &&
+    durationMs > 0 && durationMs <= maxGapMs ? durationMs : 0;
+};
+
 /**
  * Visits every gap-valid step between samples: the sample the step starts at
  * and how long it lasts. Steps longer than `maxGapMs` are skipped, so a
@@ -739,20 +754,19 @@ export const zoneIndex = (value: number, zones: readonly ZoneDefinition[]): numb
  * by everything that totals or averages a ride, including `timeInZones`.
  */
 const eachStep = (
-  samples: readonly Pick<Telemetry, "timestampMs">[],
+  samples: readonly SampleTime[],
   maxGapMs: number,
   visit: (index: number, durationMs: number) => void,
 ): void => {
   for (let index = 0; index < samples.length - 1; index += 1) {
-    const durationMs = samples[index + 1].timestampMs - samples[index].timestampMs;
-    if (durationMs <= 0 || durationMs > maxGapMs) continue;
-    visit(index, durationMs);
+    const durationMs = activeStepMs(samples[index], samples[index + 1], maxGapMs);
+    if (durationMs > 0) visit(index, durationMs);
   }
 };
 
 /** Mechanical work in kilojoules over a sample series. */
 export const workKilojoules = (
-  samples: readonly Pick<Telemetry, "timestampMs" | "powerWatts">[],
+  samples: readonly (SampleTime & Pick<Telemetry, "powerWatts">)[],
   maxGapMs = 5_000,
 ): number => {
   let joules = 0;
@@ -767,7 +781,7 @@ export const workKilojoules = (
  * no step carried a value. Weighted by time rather than sample count so an
  * uneven sample rate cannot skew it.
  */
-export const timeWeightedMean = <T extends Pick<Telemetry, "timestampMs">>(
+export const timeWeightedMean = <T extends SampleTime>(
   samples: readonly T[],
   value: (sample: T) => number | null,
   maxGapMs = 5_000,
@@ -785,7 +799,7 @@ export const timeWeightedMean = <T extends Pick<Telemetry, "timestampMs">>(
 
 /** Time-weighted mean power over a sample series, or null before there is any. */
 export const averagePowerWatts = (
-  samples: readonly Pick<Telemetry, "timestampMs" | "powerWatts">[],
+  samples: readonly (SampleTime & Pick<Telemetry, "powerWatts">)[],
   maxGapMs = 5_000,
 ): number | null => timeWeightedMean(samples, (sample) => sample.powerWatts, maxGapMs);
 
@@ -820,30 +834,25 @@ export const timeInZones = (
   maxGapMs = 5_000,
 ): number[] => {
   const totals = zones.map(() => 0);
-  for (let index = 0; index < samples.length - 1; index += 1) {
+  eachStep(samples, maxGapMs, (index, durationMs) => {
     const sample = samples[index];
-    const durationMs = samples[index + 1].timestampMs - sample.timestampMs;
-    if (durationMs <= 0 || durationMs > maxGapMs) continue;
     const value = metric === "power" ? sample.powerWatts : sample.heartRateBpm;
-    if (value === null) continue;
+    if (value === null) return;
     const found = zoneIndex(value, zones);
     if (found >= 0) totals[found] += durationMs / 1000;
-  }
+  });
   return totals;
 };
 
 /** Keep chart rendering bounded while preserving the first and last samples. */
-export const withActiveElapsed = <T extends Pick<Telemetry, "timestampMs">>(
+export const withActiveElapsed = <T extends SampleTime>(
   samples: T[],
   expectedElapsedSeconds?: number,
   maxGapMs = 5_000,
 ): Array<T & { activeElapsedMs: number }> => {
   let elapsedMs = 0;
   const result = samples.map((sample, index) => {
-    if (index > 0) {
-      const delta = sample.timestampMs - samples[index - 1].timestampMs;
-      if (delta > 0 && delta <= maxGapMs) elapsedMs += delta;
-    }
+    if (index > 0) elapsedMs += activeStepMs(samples[index - 1], sample, maxGapMs);
     return { ...sample, activeElapsedMs: elapsedMs };
   });
   const expectedMs = expectedElapsedSeconds === undefined

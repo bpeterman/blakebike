@@ -1,4 +1,4 @@
-use crate::domain::Telemetry;
+use crate::domain::{PowerMeasurement, Telemetry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -153,6 +153,7 @@ pub fn parse_indoor_bike_data(data: &[u8], timestamp_ms: i64) -> Result<Telemetr
     let flags = reader.u16()?;
     let mut telemetry = Telemetry {
         timestamp_ms,
+        power_measurement: PowerMeasurement::Missing,
         ..Telemetry::default()
     };
 
@@ -177,6 +178,7 @@ pub fn parse_indoor_bike_data(data: &[u8], timestamp_ms: i64) -> Result<Telemetr
     }
     if flags & (1 << 6) != 0 {
         telemetry.power_watts = reader.i16()?.max(0) as u16;
+        telemetry.power_measurement = PowerMeasurement::Trainer;
     }
     if flags & (1 << 7) != 0 {
         reader.skip(2)?; // average power

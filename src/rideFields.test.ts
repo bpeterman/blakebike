@@ -26,6 +26,9 @@ const profile: Profile = {
   maxHeartRateBpm: 190,
   riderWeightKg: 75,
   bikeWeightKg: 9,
+  virtualElevationM: 0,
+  rollingResistance: 0.004,
+  trainerPowerAfterDrivetrain: false,
   weightUnit: "kg",
   distanceUnit: "km",
 };
@@ -58,6 +61,7 @@ const context = (overrides: Partial<RideFieldContext> = {}): RideFieldContext =>
   intervalTotalSeconds: 120,
   targetPowerWatts: 250,
   distanceMeters: 5_000,
+  virtualSpeedKph: 36,
   profile,
   ...overrides,
 });
@@ -99,6 +103,8 @@ describe("ride fields", () => {
       unit: "W",
     });
     expect(resolved("power", "ride", "max")).toEqual({ label: "MAX POWER", value: "300", unit: "W" });
+    expect(resolved("speed")).toEqual({ label: "VIRTUAL SPEED", value: "36.0", unit: "km/h" });
+    expect(resolved("trainerSpeed")).toEqual({ label: "TRAINER SPEED", value: "30.0", unit: "km/h" });
     expect(resolved("wattsPerKilogram")).toEqual({ label: "W/KG", value: "3.47", unit: "W/kg" });
     expect(resolved("distance", "ride", "total")).toEqual({
       label: "DISTANCE",

@@ -12,6 +12,12 @@ pub struct Profile {
     pub max_heart_rate_bpm: u16,
     pub rider_weight_kg: f32,
     pub bike_weight_kg: f32,
+    #[serde(default)]
+    pub virtual_elevation_m: f64,
+    #[serde(default = "default_rolling_resistance")]
+    pub rolling_resistance: f64,
+    #[serde(default)]
+    pub trainer_power_after_drivetrain: bool,
     pub weight_unit: WeightUnit,
     pub distance_unit: DistanceUnit,
 }
@@ -40,10 +46,17 @@ impl Default for Profile {
             max_heart_rate_bpm: 190,
             rider_weight_kg: 75.0,
             bike_weight_kg: 9.0,
+            virtual_elevation_m: 0.0,
+            rolling_resistance: default_rolling_resistance(),
+            trainer_power_after_drivetrain: false,
             weight_unit: WeightUnit::Kg,
             distance_unit: DistanceUnit::Km,
         }
     }
+}
+
+fn default_rolling_resistance() -> f64 {
+    0.004
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -335,6 +348,22 @@ pub struct Telemetry {
     pub speed_kph: Option<f32>,
     pub heart_rate_bpm: Option<u8>,
     pub target_power_watts: Option<u16>,
+    #[serde(default)]
+    pub power_measurement: PowerMeasurement,
+    #[serde(default)]
+    pub distance_segment: u32,
+    #[serde(default)]
+    pub virtual_speed_kph: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PowerMeasurement {
+    #[default]
+    Unknown,
+    Missing,
+    Meter,
+    Trainer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +381,8 @@ pub struct SessionSummary {
     pub estimated_distance_meters: f64,
     pub distance_source: Option<DistanceSource>,
     pub distance_weight_kg: f32,
+    #[serde(default)]
+    pub distance_model: DistanceModel,
     pub completed: bool,
     #[serde(default)]
     pub recording_warning: Option<String>,
@@ -372,6 +403,22 @@ impl SessionSummary {
                 .max(self.elapsed_seconds),
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "version",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum DistanceModel {
+    #[default]
+    Legacy,
+    FlatRoadV1 {
+        elevation_m: f64,
+        rolling_resistance: f64,
+        trainer_power_after_drivetrain: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +489,7 @@ mod tests {
             estimated_distance_meters: 0.0,
             distance_source: None,
             distance_weight_kg: 84.0,
+            distance_model: DistanceModel::Legacy,
             completed: true,
             recording_warning: None,
         };

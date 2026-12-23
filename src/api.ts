@@ -191,6 +191,10 @@ export const api = {
     listen<DeviceSlot>("devices://slot", ({ payload }) => handler(payload)),
   onDeviceLog: (handler: (event: { role: DeviceRole; line: DeviceLogLine }) => void): Promise<UnlistenFn> =>
     listen<{ role: DeviceRole; line: DeviceLogLine }>("devices://log", ({ payload }) => handler(payload)),
+  onRideSample: (handler: (sessionId: string, sample: Telemetry) => void): Promise<UnlistenFn> =>
+    listen<[string, Telemetry]>("workout://sample", ({ payload: [sessionId, sample] }) =>
+      handler(sessionId, sample),
+    ),
   onRunnerState: (handler: (state: RunnerState) => void): Promise<UnlistenFn> =>
     listen<RunnerState>("workout://state", ({ payload }) => handler(payload)),
 };

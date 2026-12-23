@@ -11,10 +11,10 @@ use uuid::Uuid;
 use crate::{
     default_workouts::{DEFAULT_WORKOUTS_VERSION, default_workouts, is_legacy_sample},
     devices::{CalibrationRecord, KnownDevice, SourcePreferences},
-    distance::estimate_distance,
+    distance::{DistanceSettings, estimate_distance},
     domain::{
-        DistanceSource, DistanceUnit, LapMark, PlannedWorkout, Profile, SessionDetail,
-        SessionSummary, Telemetry, WeightUnit, Workout, WorkoutOrigin,
+        DistanceModel, DistanceSource, DistanceUnit, LapMark, PlannedWorkout, Profile,
+        SessionDetail, SessionSummary, Telemetry, WeightUnit, Workout, WorkoutOrigin,
     },
     intervals::{FtpSource, IntervalsAthlete},
 };
@@ -156,7 +156,7 @@ const RIDE_PANELS: [&str; 6] = [
 /// Every field a rider can put on a screen, as `metric:scope:aggregate`.
 /// Mirrors the table built in `src/rideFields.ts`; a field missing from here
 /// is dropped on load, so the two lists have to agree.
-const RIDE_FIELDS: [&str; 40] = [
+const RIDE_FIELDS: [&str; 45] = [
     "power:ride:current",
     "power:ride:average",
     "power:ride:max",
@@ -177,6 +177,11 @@ const RIDE_FIELDS: [&str; 40] = [
     "speed:ride:max",
     "speed:interval:average",
     "speed:interval:max",
+    "trainerSpeed:ride:current",
+    "trainerSpeed:ride:average",
+    "trainerSpeed:ride:max",
+    "trainerSpeed:interval:average",
+    "trainerSpeed:interval:max",
     "wattsPerKilogram:ride:current",
     "wattsPerKilogram:ride:average",
     "wattsPerKilogram:interval:average",
@@ -553,6 +558,7 @@ const MAX_ACTIVE_GAP_MS: i64 = 5_000;
 pub fn active_seconds(samples: &[Telemetry]) -> u32 {
     let active_ms: i64 = samples
         .windows(2)
+        .filter(|pair| pair[0].distance_segment == pair[1].distance_segment)
         .map(|pair| pair[1].timestamp_ms - pair[0].timestamp_ms)
         .filter(|delta| *delta > 0 && *delta <= MAX_ACTIVE_GAP_MS)
         .sum();
@@ -710,6 +716,25 @@ impl Storage {
             "distance_weight_kg",
             "REAL NOT NULL DEFAULT 84.0",
         )?;
+        ensure_column(
+            &connection,
+            "profiles",
+            "virtual_elevation_m",
+            "REAL NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &connection,
+            "profiles",
+            "rolling_resistance",
+            "REAL NOT NULL DEFAULT 0.004",
+        )?;
+        ensure_column(
+            &connection,
+            "profiles",
+            "trainer_power_after_drivetrain",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&connection, "sessions", "distance_model_json", "TEXT")?;
         ensure_column(&connection, "sessions", "recording_warning", "TEXT")?;
         // Its own column, so a reconnect's payload upsert cannot wipe it.
         ensure_column(
@@ -827,7 +852,8 @@ impl Storage {
         self.reader()?
             .query_row(
                 "SELECT id, name, ftp_watts, max_power_watts, rider_weight_kg, bike_weight_kg,
-                 weight_unit, distance_unit, max_heart_rate_bpm
+                 weight_unit, distance_unit, max_heart_rate_bpm, virtual_elevation_m,
+                 rolling_resistance, trainer_power_after_drivetrain
                  FROM profiles WHERE active = 1 LIMIT 1",
                 [],
                 |row| {
@@ -841,6 +867,9 @@ impl Storage {
                         weight_unit: parse_weight_unit(&row.get::<_, String>(6)?),
                         distance_unit: parse_distance_unit(&row.get::<_, String>(7)?),
                         max_heart_rate_bpm: row.get(8)?,
+                        virtual_elevation_m: row.get(9)?,
+                        rolling_resistance: row.get(10)?,
+                        trainer_power_after_drivetrain: row.get(11)?,
                     })
                 },
             )
@@ -1282,7 +1311,7 @@ impl Storage {
         &self,
         workout_id: Option<Uuid>,
         workout_name: &str,
-        distance_weight_kg: f32,
+        distance: DistanceSettings,
     ) -> Result<SessionSummary, String> {
         let summary = SessionSummary {
             id: Uuid::new_v4(),
@@ -1296,20 +1325,22 @@ impl Storage {
             average_cadence_rpm: None,
             estimated_distance_meters: 0.0,
             distance_source: None,
-            distance_weight_kg,
+            distance_weight_kg: distance.weight_kg,
+            distance_model: distance.model,
             completed: false,
             recording_warning: None,
         };
         self.connection()?
             .execute(
-                "INSERT INTO sessions(id, workout_id, workout_name, started_at, distance_weight_kg)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO sessions(id, workout_id, workout_name, started_at, distance_weight_kg, distance_model_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     summary.id.to_string(),
                     summary.workout_id.map(|id| id.to_string()),
                     summary.workout_name,
                     summary.started_at.to_rfc3339(),
                     summary.distance_weight_kg,
+                    serde_json::to_string(&summary.distance_model).map_err(|error| error.to_string())?,
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -1489,7 +1520,7 @@ impl Storage {
             .collect();
         summary.average_cadence_rpm = (!cadences.is_empty())
             .then(|| (cadences.iter().sum::<f64>() / cadences.len() as f64) as f32);
-        let estimate = estimate_distance(samples, summary.distance_weight_kg);
+        let estimate = estimate_distance(samples, (&summary).into());
         summary.estimated_distance_meters = estimate.total_meters;
         summary.distance_source = estimate.source;
         let last_ms = samples
@@ -1546,7 +1577,8 @@ impl Storage {
             .prepare(
                 "SELECT id, workout_id, workout_name, started_at, ended_at, elapsed_seconds,
                  average_power_watts, max_power_watts, average_cadence_rpm, completed,
-                 estimated_distance_meters, distance_source, distance_weight_kg, recording_warning
+                 estimated_distance_meters, distance_source, distance_weight_kg, recording_warning,
+                 distance_model_json
                  FROM sessions ORDER BY started_at DESC",
             )
             .map_err(|error| error.to_string())?;
@@ -1563,7 +1595,8 @@ impl Storage {
             .query_row(
                 "SELECT id, workout_id, workout_name, started_at, ended_at, elapsed_seconds,
                  average_power_watts, max_power_watts, average_cadence_rpm, completed,
-                 estimated_distance_meters, distance_source, distance_weight_kg, recording_warning
+                 estimated_distance_meters, distance_source, distance_weight_kg, recording_warning,
+                 distance_model_json
                  FROM sessions WHERE id = ?1",
                 [id.to_string()],
                 row_to_session,
@@ -1614,6 +1647,17 @@ impl Storage {
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let started: String = row.get(3)?;
     let ended: Option<String> = row.get(4)?;
+    let model_json: Option<String> = row.get(14)?;
+    let distance_model = match model_json {
+        Some(json) => serde_json::from_str(&json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                14,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        None => DistanceModel::Legacy,
+    };
     Ok(SessionSummary {
         id: parse_uuid(row.get::<_, String>(0)?)?,
         workout_id: row
@@ -1634,6 +1678,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
             .as_deref()
             .and_then(parse_distance_source),
         distance_weight_kg: row.get(12)?,
+        distance_model,
         recording_warning: row.get(13)?,
     })
 }
@@ -1724,6 +1769,12 @@ fn validate_profile(profile: &Profile) -> Result<(), String> {
     {
         return Err("Enter a rider weight from 30–250 kg and bike weight from 3–40 kg".into());
     }
+    if !(-500.0..=6000.0).contains(&profile.virtual_elevation_m) {
+        return Err("Enter a reference elevation from −500 to 6,000 m".into());
+    }
+    if !(0.001..=0.02).contains(&profile.rolling_resistance) {
+        return Err("Enter a rolling resistance coefficient from 0.001 to 0.020".into());
+    }
     Ok(())
 }
 
@@ -1733,15 +1784,19 @@ fn write_profile(connection: &Connection, profile: &Profile) -> Result<(), Strin
         .execute(
             "INSERT INTO profiles(
                id, name, ftp_watts, max_power_watts, rider_weight_kg, bike_weight_kg,
-               weight_unit, distance_unit, max_heart_rate_bpm, active
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+               weight_unit, distance_unit, max_heart_rate_bpm, virtual_elevation_m,
+               rolling_resistance, trainer_power_after_drivetrain, active
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name,
                ftp_watts = excluded.ftp_watts, max_power_watts = excluded.max_power_watts,
                rider_weight_kg = excluded.rider_weight_kg,
                bike_weight_kg = excluded.bike_weight_kg,
                weight_unit = excluded.weight_unit,
                distance_unit = excluded.distance_unit,
-               max_heart_rate_bpm = excluded.max_heart_rate_bpm",
+               max_heart_rate_bpm = excluded.max_heart_rate_bpm,
+               virtual_elevation_m = excluded.virtual_elevation_m,
+               rolling_resistance = excluded.rolling_resistance,
+               trainer_power_after_drivetrain = excluded.trainer_power_after_drivetrain",
             params![
                 profile.id.to_string(),
                 profile.name,
@@ -1752,6 +1807,9 @@ fn write_profile(connection: &Connection, profile: &Profile) -> Result<(), Strin
                 weight_unit_value(profile.weight_unit),
                 distance_unit_value(profile.distance_unit),
                 profile.max_heart_rate_bpm,
+                profile.virtual_elevation_m,
+                profile.rolling_resistance,
+                profile.trainer_power_after_drivetrain,
             ],
         )
         .map_err(|error| error.to_string())?;
@@ -2226,7 +2284,9 @@ mod tests {
     #[test]
     fn lap_marks_are_saved_with_the_ride_and_go_with_it() {
         let storage = Storage::in_memory().unwrap();
-        let session = storage.start_session(None, "Drills", 84.0).unwrap();
+        let session = storage
+            .start_session(None, "Drills", DistanceSettings::legacy(84.0))
+            .unwrap();
         let first = LapMark {
             elapsed_seconds: 60,
             timestamp_ms: 1_700_000_060_000,
@@ -2645,7 +2705,13 @@ mod tests {
     #[test]
     fn records_sample_batches_in_one_transaction() {
         let storage = Storage::in_memory().unwrap();
-        let session = storage.start_session(None, "Batch", 84.0).unwrap();
+        let session = storage
+            .start_session(
+                None,
+                "Batch",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         let samples: Vec<Telemetry> = (0..5)
             .map(|index| Telemetry {
                 timestamp_ms: 1_700_000_000_000 + index * 200,
@@ -2684,11 +2750,23 @@ mod tests {
     #[test]
     fn unfinished_sessions_are_closed_from_samples_and_empty_ones_removed() {
         let storage = Storage::in_memory().unwrap();
-        let mut finished = storage.start_session(None, "Done", 84.0).unwrap();
+        let mut finished = storage
+            .start_session(
+                None,
+                "Done",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         finished.ended_at = Some(Utc::now());
         finished.elapsed_seconds = 7;
         storage.finish_session(&finished).unwrap();
-        let orphan = storage.start_session(None, "Died", 84.0).unwrap();
+        let orphan = storage
+            .start_session(
+                None,
+                "Died",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         for (index, watts) in [100_u16, 200, 300].into_iter().enumerate() {
             storage
                 .record_sample(
@@ -2700,11 +2778,18 @@ mod tests {
                         speed_kph: Some(30.0),
                         heart_rate_bpm: None,
                         target_power_watts: None,
+                        ..Telemetry::default()
                     },
                 )
                 .unwrap();
         }
-        let empty = storage.start_session(None, "Empty", 84.0).unwrap();
+        let empty = storage
+            .start_session(
+                None,
+                "Empty",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         assert_eq!(storage.unfinished_sessions().unwrap().len(), 2);
 
         let report = storage.finalize_orphaned_sessions().unwrap();
@@ -2745,7 +2830,13 @@ mod tests {
     #[test]
     fn stores_free_ride_without_a_workout() {
         let storage = Storage::in_memory().unwrap();
-        let mut session = storage.start_session(None, "Free Ride", 84.0).unwrap();
+        let mut session = storage
+            .start_session(
+                None,
+                "Free Ride",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         session.estimated_distance_meters = 12_345.6;
         session.distance_source = Some(DistanceSource::Mixed);
         storage.finish_session(&session).unwrap();
@@ -2764,6 +2855,9 @@ mod tests {
         let mut profile = storage.profile().unwrap();
         profile.rider_weight_kg = 81.25;
         profile.bike_weight_kg = 10.5;
+        profile.virtual_elevation_m = 1_609.344;
+        profile.rolling_resistance = 0.005;
+        profile.trainer_power_after_drivetrain = true;
         profile.weight_unit = WeightUnit::Lb;
         profile.distance_unit = DistanceUnit::Mi;
         storage.save_profile(&profile).unwrap();
@@ -2771,8 +2865,34 @@ mod tests {
         let stored = storage.profile().unwrap();
         assert_eq!(stored.rider_weight_kg, 81.25);
         assert_eq!(stored.bike_weight_kg, 10.5);
+        assert_eq!(stored.virtual_elevation_m, 1_609.344);
+        assert_eq!(stored.rolling_resistance, 0.005);
+        assert!(stored.trainer_power_after_drivetrain);
         assert_eq!(stored.weight_unit, WeightUnit::Lb);
         assert_eq!(stored.distance_unit, DistanceUnit::Mi);
+
+        let ride = storage
+            .start_session(None, "Denver", (&stored).into())
+            .unwrap();
+        profile.virtual_elevation_m = 0.0;
+        storage.save_profile(&profile).unwrap();
+        assert_eq!(
+            storage
+                .session(ride.id)
+                .unwrap()
+                .unwrap()
+                .summary
+                .distance_model,
+            ride.distance_model
+        );
+        assert_eq!(
+            ride.distance_model,
+            DistanceModel::FlatRoadV1 {
+                elevation_m: 1_609.344,
+                rolling_resistance: 0.005,
+                trainer_power_after_drivetrain: true,
+            }
+        );
     }
 
     #[test]
@@ -2814,7 +2934,13 @@ mod tests {
         assert_eq!(profile.weight_unit, WeightUnit::Kg);
         assert_eq!(profile.distance_unit, DistanceUnit::Km);
         assert_eq!(profile.max_heart_rate_bpm, 190);
-        let session = storage.start_session(None, "Migrated", 84.0).unwrap();
+        let session = storage
+            .start_session(
+                None,
+                "Migrated",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         assert_eq!(
             storage
                 .session(session.id)

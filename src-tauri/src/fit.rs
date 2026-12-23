@@ -8,7 +8,7 @@ use fit::{Decoder, Encoder, Field, FieldKind, Message, Value, profile::MesgNum};
 
 use crate::{
     distance::{DistancePoint, estimate_distance},
-    domain::{LapMark, SessionDetail, SessionSummary, Telemetry},
+    domain::{DistanceModel, LapMark, SessionDetail, SessionSummary, Telemetry},
     storage::Storage,
 };
 
@@ -61,23 +61,29 @@ pub fn reconcile_ride_files(directory: &Path, storage: &Storage) -> ReconcileRep
     {
         let path = ride_file_path(directory, &summary);
         let existed = fit_file_is_compatible(&path);
+        if existed {
+            report.existing += 1;
+            continue;
+        }
         let result = storage
             .session(summary.id)
             .and_then(|detail| detail.ok_or_else(|| "Ride disappeared during backfill".to_string()))
-            .and_then(|mut detail| {
-                let estimate =
-                    estimate_distance(&detail.samples, detail.summary.distance_weight_kg);
-                detail.summary.estimated_distance_meters = estimate.total_meters;
-                detail.summary.distance_source = estimate.source;
-                storage.update_session_distance(
-                    detail.summary.id,
-                    estimate.total_meters,
-                    estimate.source,
-                )?;
+            .and_then(|detail| {
+                // A buffered recorder can finish writing after the summary was
+                // finalized. Legacy rows with a saved result keep that result.
+                if summary.distance_model != DistanceModel::Legacy
+                    || summary.distance_source.is_none()
+                {
+                    let estimate = estimate_distance(&detail.samples, (&summary).into());
+                    storage.update_session_distance(
+                        summary.id,
+                        estimate.total_meters,
+                        estimate.source,
+                    )?;
+                }
                 ensure_ride_file(directory, &detail).map(|_| ())
             });
         match result {
-            Ok(()) if existed => report.existing += 1,
             Ok(()) => report.generated += 1,
             Err(error) => report.failures.push((summary.id, error)),
         }
@@ -91,7 +97,7 @@ pub fn encode_activity(detail: &SessionDetail) -> Result<Vec<u8>, String> {
     let ended_at = summary.ended_at.unwrap_or_else(|| {
         started_at + chrono::Duration::seconds(i64::from(summary.elapsed_seconds))
     });
-    let distance = estimate_distance(&detail.samples, summary.distance_weight_kg);
+    let distance = estimate_distance(&detail.samples, summary.into());
     let session = Totals::session(summary, ended_at, &detail.samples, &distance.points);
     let laps = laps(detail, &distance.points, &session);
     let mut messages = vec![
@@ -298,8 +304,10 @@ fn record_message(sample: &Telemetry, distance: &DistancePoint) -> Result<Messag
         datetime_field(253, "timestamp", timestamp),
         uint_field(7, "power", u64::from(sample.power_watts)),
         float_field(5, "distance", distance.distance_meters),
-        float_field(6, "speed", distance.speed_mps),
     ];
+    if let Some(speed) = distance.speed_mps {
+        fields.push(float_field(6, "speed", speed));
+    }
     if let Some(heart_rate) = sample.heart_rate_bpm {
         fields.push(uint_field(3, "heart_rate", u64::from(heart_rate)));
     }
@@ -593,7 +601,10 @@ impl Totals {
                 .then(|| cadences.iter().sum::<f32>() / cadences.len() as f32),
             average_speed_mps: (timer_seconds > 0)
                 .then(|| distance_meters / f64::from(timer_seconds)),
-            max_speed_mps: points.iter().map(|point| point.speed_mps).reduce(f64::max),
+            max_speed_mps: points
+                .iter()
+                .filter_map(|point| point.speed_mps)
+                .reduce(f64::max),
             average_heart_rate: (!heart_rates.is_empty()).then(|| {
                 (heart_rates
                     .iter()
@@ -699,6 +710,7 @@ mod tests {
                 estimated_distance_meters: 0.0,
                 distance_source: None,
                 distance_weight_kg: 84.0,
+                distance_model: DistanceModel::Legacy,
                 completed: true,
                 recording_warning: None,
             },
@@ -710,6 +722,7 @@ mod tests {
                     speed_kph: Some(30.0),
                     heart_rate_bpm: Some(140),
                     target_power_watts: Some(200),
+                    ..Telemetry::default()
                 },
                 Telemetry {
                     timestamp_ms: (started_at + chrono::Duration::seconds(1)).timestamp_millis(),
@@ -718,6 +731,7 @@ mod tests {
                     speed_kph: Some(32.0),
                     heart_rate_bpm: Some(150),
                     target_power_watts: Some(220),
+                    ..Telemetry::default()
                 },
             ],
             laps: Vec::new(),
@@ -805,6 +819,7 @@ mod tests {
                 speed_kph: Some(36.0),
                 heart_rate_bpm: Some(140),
                 target_power_watts: None,
+                ..Telemetry::default()
             })
             .collect();
         detail.laps = vec![
@@ -958,6 +973,64 @@ mod tests {
     }
 
     #[test]
+    fn virtual_fit_records_match_the_distance_estimate_and_omit_missing_speed() {
+        use crate::domain::PowerMeasurement;
+
+        let mut detail = detail();
+        detail.summary.distance_model = DistanceModel::FlatRoadV1 {
+            elevation_m: 5_280.0 * 0.3048,
+            rolling_resistance: 0.004,
+            trainer_power_after_drivetrain: true,
+        };
+        detail.summary.distance_weight_kg = 95.2544;
+        for sample in &mut detail.samples {
+            sample.power_measurement = PowerMeasurement::Trainer;
+            sample.power_watts = 210;
+        }
+        detail.samples.push(Telemetry {
+            timestamp_ms: detail.summary.started_at.timestamp_millis() + 2_000,
+            power_measurement: PowerMeasurement::Missing,
+            speed_kph: Some(42.0),
+            ..Telemetry::default()
+        });
+        let bytes = encode_activity(&detail).unwrap();
+        let (messages, errors) = Decoder::builder(&bytes).build().read_all();
+        assert!(errors.is_empty(), "{errors:?}");
+        let records: Vec<_> = messages
+            .iter()
+            .filter(|message| message.name == "record")
+            .collect();
+        assert_eq!(records.len(), 3);
+        for record in &records[..2] {
+            let speed = record
+                .field("speed")
+                .or_else(|| record.field("enhanced_speed"))
+                .unwrap()
+                .value
+                .as_f64()
+                .unwrap();
+            assert!((speed - 10.095_052).abs() < 0.001);
+        }
+        assert!(records[2].field("speed").is_none());
+        assert!(records[2].field("enhanced_speed").is_none());
+        let distance = records[2]
+            .field("distance")
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap();
+        let session = messages
+            .iter()
+            .find(|message| message.name == "session")
+            .unwrap();
+        assert_eq!(
+            session.field("total_distance").unwrap().value.as_f64(),
+            Some(distance)
+        );
+        assert!((distance - 10.095_052).abs() < 0.01);
+    }
+
+    #[test]
     fn persists_to_a_deterministic_safe_path() {
         let directory = tempdir().unwrap();
         let detail = detail();
@@ -1010,7 +1083,13 @@ mod tests {
     #[test]
     fn reconciliation_backfills_missing_files_without_changing_ride_data() {
         let storage = Storage::in_memory().unwrap();
-        let mut summary = storage.start_session(None, "Backfill Ride", 84.0).unwrap();
+        let mut summary = storage
+            .start_session(
+                None,
+                "Backfill Ride",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         let sample = detail().samples[0].clone();
         storage.record_sample(summary.id, &sample).unwrap();
         summary.ended_at = Some(summary.started_at + chrono::Duration::seconds(1));
@@ -1036,7 +1115,13 @@ mod tests {
     #[test]
     fn reconciliation_reports_filesystem_failures_and_preserves_the_ride() {
         let storage = Storage::in_memory().unwrap();
-        let mut summary = storage.start_session(None, "Protected Ride", 84.0).unwrap();
+        let mut summary = storage
+            .start_session(
+                None,
+                "Protected Ride",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         summary.ended_at = Some(summary.started_at);
         storage.finish_session(&summary).unwrap();
 

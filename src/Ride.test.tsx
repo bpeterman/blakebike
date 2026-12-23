@@ -25,6 +25,9 @@ const profile: Profile = {
   maxHeartRateBpm: 190,
   riderWeightKg: 75,
   bikeWeightKg: 9,
+  virtualElevationM: 0,
+  rollingResistance: 0.004,
+  trainerPowerAfterDrivetrain: false,
   weightUnit: "kg",
   distanceUnit: "km",
 };

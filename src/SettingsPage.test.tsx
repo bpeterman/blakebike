@@ -37,6 +37,9 @@ const profile: Profile = {
   maxHeartRateBpm: 190,
   riderWeightKg: 75,
   bikeWeightKg: 9,
+  virtualElevationM: 0,
+  rollingResistance: 0.004,
+  trainerPowerAfterDrivetrain: false,
   weightUnit: "kg",
   distanceUnit: "km",
 };
@@ -85,6 +88,16 @@ const syncButton = () => screen.getByRole("button", { name: "Sync from Intervals
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+});
+
+it("saves reference elevation in meters when the profile displays feet", () => {
+  const onSave = vi.fn();
+  renderSettings({ profile: { ...profile, distanceUnit: "mi" }, onSave });
+  fireEvent.change(screen.getByLabelText("Reference elevation (ft)"), {
+    target: { value: "5280" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+  expect(onSave.mock.lastCall?.[0].virtualElevationM).toBeCloseTo(1609.344, 6);
 });
 
 describe("training zone settings", () => {

@@ -26,7 +26,7 @@ use super::{
     spawn_ble_link_worker, spawn_link_worker,
 };
 use crate::{
-    domain::Telemetry,
+    domain::{PowerMeasurement, Telemetry},
     ftms::{
         FITNESS_MACHINE_CONTROL_POINT, FITNESS_MACHINE_FEATURE, FITNESS_MACHINE_STATUS, FtmsError,
         INDOOR_BIKE_DATA, ResponseCode, SUPPORTED_POWER_RANGE, SpinDownStatus,
@@ -548,6 +548,8 @@ impl Trainer {
                         speed_kph: Some(30.0 + wobble / 3.0),
                         heart_rate_bpm: Some((125.0 + requested / 20.0).min(185.0) as u8),
                         target_power_watts: Some(requested as u16),
+                        power_measurement: PowerMeasurement::Trainer,
+                        ..Telemetry::default()
                     };
                     slot.record_sample(None);
                     if first {

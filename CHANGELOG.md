@@ -19,6 +19,17 @@ Conventions:
 
 ## [Unreleased]
 
+New indoor rides estimate flat-road speed and distance from your power and reference elevation.
+
+### Added
+
+- Set a reference elevation under **Settings → Training and distance**. BlakeBike uses it to estimate air density for each new ride.
+- Add **Trainer Speed** under **Settings → Ride screens** to see the speed your trainer reports alongside **Virtual Speed**.
+
+### Changed
+
+- Virtual speed, saved distance, and FIT exports use the same measured-power model. Gear changes at the same power have no effect on virtual speed. Saved rides keep their original distance.
+
 ## [0.6.1] - 2026-10-15
 
 Dropdown menus now show their chevron in the app, so it is clear you can change them.

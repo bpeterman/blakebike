@@ -236,7 +236,7 @@ function App() {
   const importRef = useRef<HTMLInputElement>(null);
   const runnerRef = useRef<RunnerState>(runner);
   const liveSessionRef = useRef<string | null>(null);
-  const lastHistorySampleMsRef = useRef(0);
+  const lastHistorySampleRef = useRef<Telemetry | undefined>(undefined);
 
   // Re-read everything the Intervals.icu mirrors feed: the calendar cache,
   // the status line, and (when the library half ran) the workouts table.
@@ -312,8 +312,7 @@ function App() {
         liveSessionRef.current = nextRunner.sessionId;
         const session = await api.session(nextRunner.sessionId);
         setTelemetryHistory(session?.samples ?? []);
-        lastHistorySampleMsRef.current =
-          session?.samples[session.samples.length - 1]?.timestampMs ?? 0;
+        lastHistorySampleRef.current = session?.samples[session.samples.length - 1];
       }
       setSelectedWorkout((current) => current ?? nextWorkouts[0]?.id ?? null);
     } catch (cause) {
@@ -355,13 +354,16 @@ function App() {
         else subscriptions.push(off);
       });
     };
-    track(api.onTelemetry((sample) => {
-      setTelemetry(sample);
+    track(api.onTelemetry(setTelemetry));
+    track(api.onRideSample((sessionId, sample) => {
+      if (liveSessionRef.current !== sessionId) return;
+      const last = lastHistorySampleRef.current;
       if (
-        runnerRef.current.status === "running" &&
-        sample.timestampMs - lastHistorySampleMsRef.current >= 1_000
+        last === undefined ||
+        sample.distanceSegment !== last.distanceSegment ||
+        sample.timestampMs - last.timestampMs >= 1_000
       ) {
-        lastHistorySampleMsRef.current = sample.timestampMs;
+        lastHistorySampleRef.current = sample;
         setTelemetryHistory((history) => [...history, sample]);
       }
     }));
@@ -374,7 +376,7 @@ function App() {
         liveSessionRef.current !== state.sessionId
       ) {
         liveSessionRef.current = state.sessionId;
-        lastHistorySampleMsRef.current = 0;
+        lastHistorySampleRef.current = undefined;
         setTelemetryHistory([]);
       }
       if (state.status === "finished" || state.status === "error") {
@@ -1466,6 +1468,7 @@ export function Ride({
     intervalTotalSeconds,
     targetPowerWatts: targetPower,
     distanceMeters,
+    virtualSpeedKph: riding ? runner.virtualSpeedKph ?? null : null,
     profile,
   };
 
@@ -1978,6 +1981,7 @@ const rideFieldIcons: Record<RideMetric, typeof Activity> = {
   cadence: RefreshCw,
   heartRate: HeartPulse,
   speed: Gauge,
+  trainerSpeed: Gauge,
   wattsPerKilogram: Scale,
   ftpPercent: Percent,
   distance: Route,
@@ -2121,15 +2125,51 @@ export function SettingsPage({
     else setZoneSync(set, enabled);
   };
 
+  const elevationUnit = draft.distanceUnit === "mi" ? "ft" : "m";
+  const metersPerElevationUnit = elevationUnit === "ft" ? 0.3048 : 1;
+
   return (
     <>
       <PageHeader eyebrow="LOCAL PROFILE" title="Settings" />
-      <section className="card settings-card"><div><span className="label">RIDER PROFILE</span><h2>Training and distance</h2><p>Your weight and bike weight support flat-road distance estimates when the trainer does not report speed. Values are stored in kilograms regardless of display units.</p></div><form onSubmit={(event) => { event.preventDefault(); onSave(draft); }}>
+      <section className="card settings-card"><div><span className="label">RIDER PROFILE</span><h2>Training and distance</h2><p>BlakeBike uses measured power, total weight, and reference elevation to estimate speed and distance on a flat road. Elevation adjusts air density.</p></div><form onSubmit={(event) => { event.preventDefault(); onSave(draft); }}>
         <label>Rider name<input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })}/></label>
         <div className="form-row"><label>FTP (watts)<EditableNumberInput min={50} max={500} value={draft.ftpWatts} onValueChange={(ftpWatts) => setDraft({ ...draft, ftpWatts })}/></label><label>Maximum heart rate (bpm)<EditableNumberInput min={100} max={230} value={draft.maxHeartRateBpm} onValueChange={(maxHeartRateBpm) => setDraft({ ...draft, maxHeartRateBpm })}/></label></div>
         <label>Safety power limit<EditableNumberInput min={100} max={2500} value={draft.maxPowerWatts} onValueChange={(maxPowerWatts) => setDraft({ ...draft, maxPowerWatts })}/></label>
         <div className="form-row"><label>Weight unit<select value={draft.weightUnit} onChange={(event) => setDraft({ ...draft, weightUnit: event.target.value as Profile["weightUnit"] })}><option value="kg">Kilograms (kg)</option><option value="lb">Pounds (lb)</option></select></label><label>Distance unit<select value={draft.distanceUnit} onChange={(event) => setDraft({ ...draft, distanceUnit: event.target.value as Profile["distanceUnit"] })}><option value="km">Kilometers</option><option value="mi">Miles</option></select></label></div>
         <div className="form-row"><label>Rider weight ({draft.weightUnit})<EditableNumberInput step={0.1} min={draft.weightUnit === "lb" ? 66 : 30} max={draft.weightUnit === "lb" ? 551 : 250} value={displayedWeight(draft.riderWeightKg, draft.weightUnit)} onValueChange={(value) => setDraft({ ...draft, riderWeightKg: storedWeight(value, draft.weightUnit) })}/></label><label>Bike weight ({draft.weightUnit})<EditableNumberInput step={0.1} min={draft.weightUnit === "lb" ? 7 : 3} max={draft.weightUnit === "lb" ? 88 : 40} value={displayedWeight(draft.bikeWeightKg, draft.weightUnit)} onValueChange={(value) => setDraft({ ...draft, bikeWeightKg: storedWeight(value, draft.weightUnit) })}/></label></div>
+        <label>
+          Reference elevation ({elevationUnit})
+          <EditableNumberInput
+            min={Math.ceil(-500 / metersPerElevationUnit)}
+            max={Math.floor(6000 / metersPerElevationUnit)}
+            value={Math.round(draft.virtualElevationM / metersPerElevationUnit)}
+            onValueChange={(value) => setDraft({ ...draft, virtualElevationM: value * metersPerElevationUnit })}
+          />
+        </label>
+        <details>
+          <summary>Advanced distance settings</summary>
+          <label>
+            Rolling resistance coefficient
+            <EditableNumberInput
+              min={0.001}
+              max={0.02}
+              step={0.0001}
+              value={draft.rollingResistance}
+              onValueChange={(rollingResistance) => setDraft({ ...draft, rollingResistance })}
+            />
+          </label>
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={draft.trainerPowerAfterDrivetrain}
+              onChange={(event) => setDraft({ ...draft, trainerPowerAfterDrivetrain: event.target.checked })}
+            />
+            <span>
+              Trainer measures power after drivetrain losses
+              <small>Enable this for a trainer that reports power measured at the cassette. A pedal or crank power meter still uses the standard drivetrain adjustment.</small>
+            </span>
+          </label>
+        </details>
         <button className="primary" type="submit">Save settings</button>
       </form></section>
       <RideScreensEditor

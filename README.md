@@ -15,7 +15,7 @@ FTMS smart trainers. The initial target platforms are macOS and Ubuntu/Pop!_OS
 - Drag across a ride history chart to see average, maximum, and minimum
   power and heart rate for that section
 - Persistent Garmin-compatible Ride Files with a guided Garmin Connect handoff
-- Estimated indoor distance from trainer speed or a flat-road power model
+- Power-based virtual speed and distance on a flat road at your reference elevation
 - Independent kg/lb and km/mi display preferences with metric backend storage
 
 ## Installing a release

@@ -49,7 +49,7 @@ const session = {
 
 vi.mock("./api", () => ({
   api: {
-    profile: vi.fn(async () => ({ id: "rider", name: "Rider", ftpWatts: 200, maxPowerWatts: 1000, maxHeartRateBpm: 190, riderWeightKg: 75, bikeWeightKg: 9, weightUnit: "kg", distanceUnit: "km" })),
+    profile: vi.fn(async () => ({ id: "rider", name: "Rider", ftpWatts: 200, maxPowerWatts: 1000, maxHeartRateBpm: 190, riderWeightKg: 75, bikeWeightKg: 9, virtualElevationM: 0, rollingResistance: 0.004, trainerPowerAfterDrivetrain: false, weightUnit: "kg", distanceUnit: "km" })),
     workouts: vi.fn(async () => []),
     sessions: vi.fn(async () => []),
     devicesSnapshot: vi.fn(async () => ({ slots: [], scanning: false, scanError: null, sourcePreferences: { power: { mode: "auto" }, cadence: { mode: "auto" }, heartRate: { mode: "auto" } }, sources: { power: null, cadence: null, heartRate: null } })),
@@ -71,6 +71,7 @@ vi.mock("./api", () => ({
     reportEvent: vi.fn(async () => undefined),
     reportError: vi.fn(async () => undefined),
     onTelemetry: vi.fn(async () => () => undefined),
+    onRideSample: vi.fn(async () => () => undefined),
     onRunnerState: vi.fn(async (handler: (state: RunnerState) => void) => { listeners.runner = handler; return () => undefined; }),
     onDeviceSlot: vi.fn(async () => () => undefined),
     onDeviceLog: vi.fn(async () => () => undefined),

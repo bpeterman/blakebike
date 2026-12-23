@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering},
         mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
     time::Duration,
@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use crate::{
     devices::{ControlError, DeviceHub, DeviceState},
-    distance::{DistanceAccumulator, estimate_distance},
+    distance::{DistanceAccumulator, DistanceSettings, estimate_distance},
     domain::{Interval, LapMark, SessionSummary, Telemetry, Workout},
     fit::ensure_ride_file,
     ftms::ResponseCode,
@@ -114,6 +114,8 @@ pub enum RunnerState {
         /// Distance ridden so far, from the same estimator as the saved ride.
         #[serde(default)]
         distance_meters: f64,
+        #[serde(default)]
+        virtual_speed_kph: Option<f64>,
         /// Target the ride wants on the trainer right now (after bias and any
         /// override). Whether the trainer has it is `control`.
         target_power_watts: Option<u16>,
@@ -148,6 +150,8 @@ pub enum RunnerState {
         interval_elapsed_seconds: u32,
         #[serde(default)]
         distance_meters: f64,
+        #[serde(default)]
+        virtual_speed_kph: Option<f64>,
         target_power_watts: Option<u16>,
         planned_target_watts: Option<u16>,
         manual_erg: bool,
@@ -230,6 +234,8 @@ struct TrainerIntent {
 #[derive(Clone)]
 struct Controls {
     control: Arc<AtomicU8>,
+    // Incremented on pause so every sample identifies its active segment.
+    distance_segment: Arc<AtomicU32>,
     /// Target of the running free-ride interval (manual ERG).
     manual_target: Arc<AtomicU16>,
     /// A free-ride interval is running.
@@ -257,6 +263,7 @@ impl Default for Controls {
     fn default() -> Self {
         Self {
             control: Arc::new(AtomicU8::new(STOPPED)),
+            distance_segment: Arc::new(AtomicU32::new(0)),
             manual_target: Arc::new(AtomicU16::new(MANUAL_START_WATTS)),
             manual_active: Arc::new(AtomicBool::new(false)),
             planned_active: Arc::new(AtomicBool::new(false)),
@@ -360,7 +367,7 @@ impl WorkoutRunner {
         workout: Workout,
         ftp: u16,
         rider_max: u16,
-        distance_weight_kg: f32,
+        distance_settings: DistanceSettings,
         devices: Arc<DeviceHub>,
         storage: Arc<Storage>,
     ) -> Result<Uuid, String> {
@@ -378,7 +385,7 @@ impl WorkoutRunner {
             Some(total_seconds),
             false,
             rider_max,
-            distance_weight_kg,
+            distance_settings,
             devices,
             storage,
         )
@@ -389,7 +396,7 @@ impl WorkoutRunner {
         &self,
         app: Option<AppHandle>,
         rider_max: u16,
-        distance_weight_kg: f32,
+        distance_settings: DistanceSettings,
         devices: Arc<DeviceHub>,
         storage: Arc<Storage>,
     ) -> Result<Uuid, String> {
@@ -401,7 +408,7 @@ impl WorkoutRunner {
             None,
             true,
             rider_max,
-            distance_weight_kg,
+            distance_settings,
             devices,
             storage,
         )
@@ -418,7 +425,7 @@ impl WorkoutRunner {
         total_seconds: Option<u32>,
         standalone: bool,
         rider_max: u16,
-        distance_weight_kg: f32,
+        distance_settings: DistanceSettings,
         devices: Arc<DeviceHub>,
         storage: Arc<Storage>,
     ) -> Result<Uuid, String> {
@@ -445,7 +452,7 @@ impl WorkoutRunner {
             ControlError::NotConnected => "Connect a trainer before starting a workout".to_string(),
             other => other.to_string(),
         })?;
-        let session = storage.start_session(workout_id, &ride_name, distance_weight_kg)?;
+        let session = storage.start_session(workout_id, &ride_name, distance_settings)?;
         let session_id = session.id;
         devices.set_ride_active(true);
         // A ride is not a good time for the Mac to go to sleep. Headless runs
@@ -482,6 +489,7 @@ impl WorkoutRunner {
             "Ride starting"
         );
         self.controls.control.store(RUNNING, Ordering::Relaxed);
+        self.controls.distance_segment.store(0, Ordering::Relaxed);
         self.controls.manual_active.store(false, Ordering::Relaxed);
         self.controls.planned_active.store(false, Ordering::Relaxed);
         self.controls.clear_override();
@@ -514,7 +522,7 @@ impl WorkoutRunner {
             standalone,
             workout_complete: false,
             rider_max,
-            distance_weight_kg,
+            distance_settings,
             session_id,
             devices,
             state: self.state.clone(),
@@ -822,6 +830,9 @@ impl WorkoutRunner {
         if current == RUNNING {
             tracing::info!("Workout paused");
             self.controls.control.store(PAUSED, Ordering::Relaxed);
+            self.controls
+                .distance_segment
+                .fetch_add(1, Ordering::Relaxed);
         } else if current == PAUSED {
             tracing::info!("Workout resumed");
             self.controls.control.store(RUNNING, Ordering::Relaxed);
@@ -978,7 +989,7 @@ struct Ride {
     /// free-ride tail and the rider ends the ride.
     workout_complete: bool,
     rider_max: u16,
-    distance_weight_kg: f32,
+    distance_settings: DistanceSettings,
     session_id: Uuid,
     devices: Arc<DeviceHub>,
     state: Arc<RwLock<RunnerState>>,
@@ -1032,7 +1043,7 @@ async fn run_timeline(ride: &mut Ride, stats: &mut RideStats) -> bool {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut clock = RideClock::new(Instant::now());
-    let mut distance = DistanceAccumulator::new(ride.distance_weight_kg);
+    let mut distance = DistanceAccumulator::new(ride.distance_settings);
     let mut interval_index = 0_usize;
     let mut interval_start: u64 = 0;
     let mut current_target: Option<u16> = None;
@@ -1049,9 +1060,17 @@ async fn run_timeline(ride: &mut Ride, stats: &mut RideStats) -> bool {
             received = telemetry_rx.recv(), if telemetry_open => {
                 match received {
                     Ok(mut sample) => {
+                        let segment = controls.distance_segment.load(Ordering::Relaxed);
+                        if clock.is_paused() || matches!(controls.control.load(Ordering::Relaxed), PAUSED | STOPPED) {
+                            continue;
+                        }
                         sample.target_power_watts = current_target;
+                        sample.distance_segment = segment;
+                        sample.virtual_speed_kph = distance.push(&sample).map(|speed| speed * 3.6);
                         stats.record(&sample);
-                        distance.push(&sample);
+                        if let Some(app) = &ride.app {
+                            let _ = app.emit("workout://sample", (ride.session_id, &sample));
+                        }
                         ride.recorder.push(sample);
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1098,7 +1117,7 @@ async fn run_timeline(ride: &mut Ride, stats: &mut RideStats) -> bool {
                     interval_index,
                     interval_start,
                     current_target,
-                    distance.meters(),
+                    &distance,
                 )
                 .await;
                 continue;
@@ -1189,7 +1208,7 @@ async fn run_timeline(ride: &mut Ride, stats: &mut RideStats) -> bool {
             interval_index,
             interval_start,
             target,
-            distance.meters(),
+            &distance,
         )
         .await;
     }
@@ -1247,7 +1266,7 @@ async fn publish(
     interval_index: usize,
     interval_start: u64,
     target: Option<u16>,
-    distance_meters: f64,
+    distance: &DistanceAccumulator,
 ) {
     let interval = &ride.intervals[interval_index];
     let interval_elapsed = clock.position.saturating_sub(interval_start) as u32;
@@ -1257,6 +1276,7 @@ async fn publish(
         target_at(interval, interval_elapsed)
     };
     let control = *ride.status_rx.borrow();
+    let distance_meters = distance.meters();
     let next = if paused {
         RunnerState::Paused {
             session_id: ride.session_id,
@@ -1268,6 +1288,7 @@ async fn publish(
             interval_index,
             interval_elapsed_seconds: interval_elapsed,
             distance_meters,
+            virtual_speed_kph: None,
             target_power_watts: target,
             planned_target_watts: planned,
             manual_erg: interval.free_ride,
@@ -1289,6 +1310,10 @@ async fn publish(
             interval_index,
             interval_elapsed_seconds: interval_elapsed,
             distance_meters,
+            virtual_speed_kph: distance.speed_kph_at(
+                Utc::now().timestamp_millis(),
+                ride.controls.distance_segment.load(Ordering::Relaxed),
+            ),
             target_power_watts: target,
             planned_target_watts: planned,
             manual_erg: interval.free_ride,
@@ -1855,7 +1880,7 @@ fn finish(
                 .into(),
         );
     }
-    let estimate = estimate_distance(&detail.samples, summary.distance_weight_kg);
+    let estimate = estimate_distance(&detail.samples, (&summary).into());
     summary.estimated_distance_meters = estimate.total_meters;
     summary.distance_source = estimate.source;
     summary.completed = completed;
@@ -1944,6 +1969,7 @@ mod tests {
             interval_index: 0,
             interval_elapsed_seconds: 12,
             distance_meters: 1234.5,
+            virtual_speed_kph: Some(36.0),
             target_power_watts: Some(100),
             planned_target_watts: None,
             manual_erg: true,
@@ -1982,6 +2008,7 @@ mod tests {
             interval_index: 1,
             interval_elapsed_seconds: 15,
             distance_meters: 0.0,
+            virtual_speed_kph: None,
             target_power_watts: Some(200),
             planned_target_watts: Some(200),
             manual_erg: false,
@@ -2146,7 +2173,13 @@ mod tests {
         let rig = rig().await;
         let session_id = rig
             .runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |state| {
@@ -2226,7 +2259,7 @@ mod tests {
                 workout,
                 200,
                 800,
-                84.0,
+                (&crate::domain::Profile::default()).into(),
                 rig.hub.clone(),
                 rig.storage.clone(),
             )
@@ -2297,7 +2330,13 @@ mod tests {
         let rig = rig().await;
         let session_id = rig
             .runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         rig.hub
@@ -2339,8 +2378,15 @@ mod tests {
     #[tokio::test]
     async fn the_ride_publishes_distance_as_it_is_ridden() {
         let rig = rig().await;
-        rig.runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+        let session_id = rig
+            .runner
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         let rolling = wait_for(&rig.runner, |state| {
@@ -2349,16 +2395,55 @@ mod tests {
         .await;
         let RunnerState::Running {
             distance_meters: first,
+            virtual_speed_kph: Some(speed),
             ..
         } = rolling
         else {
             panic!("{rolling:?}");
         };
+        assert!(speed > 0.0);
         wait_for(&rig.runner, |state| {
             matches!(state, RunnerState::Running { distance_meters, .. } if *distance_meters > first)
         })
         .await;
+        rig.runner.pause_or_resume().await.unwrap();
+        let paused = wait_for(&rig.runner, |state| {
+            matches!(state, RunnerState::Paused { .. })
+        })
+        .await;
+        let RunnerState::Paused {
+            distance_meters: paused_meters,
+            ..
+        } = paused
+        else {
+            panic!("{paused:?}");
+        };
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(matches!(rig.runner.state().await,
+            RunnerState::Paused { distance_meters, virtual_speed_kph: None, .. }
+            if distance_meters == paused_meters));
+        rig.runner.pause_or_resume().await.unwrap();
+        wait_for(&rig.runner, |state| {
+            matches!(state, RunnerState::Running { distance_meters, .. } if *distance_meters > paused_meters)
+        })
+        .await;
         rig.runner.stop().await.unwrap();
+        wait_for(&rig.runner, |state| {
+            matches!(state, RunnerState::Finished { .. })
+        })
+        .await;
+        let ride = rig.storage.session(session_id).unwrap().unwrap();
+        assert!(
+            ride.samples
+                .iter()
+                .any(|sample| sample.distance_segment == 1)
+        );
+        let replay = estimate_distance(&ride.samples, (&ride.summary).into());
+        assert_eq!(replay.total_meters, ride.summary.estimated_distance_meters);
+        assert_eq!(
+            ride.summary.distance_source,
+            Some(crate::domain::DistanceSource::Power)
+        );
         rig.hub.disconnect().await;
     }
 
@@ -2366,7 +2451,13 @@ mod tests {
     async fn link_loss_keeps_the_ride_running_and_controls_stay_responsive() {
         let rig = rig().await;
         rig.runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |state| {
@@ -2508,7 +2599,7 @@ mod tests {
                 workout,
                 200,
                 800,
-                84.0,
+                (&crate::domain::Profile::default()).into(),
                 rig.hub.clone(),
                 rig.storage.clone(),
             )
@@ -2611,7 +2702,7 @@ mod tests {
                 workout,
                 200,
                 800,
-                84.0,
+                (&crate::domain::Profile::default()).into(),
                 rig.hub.clone(),
                 rig.storage.clone(),
             )
@@ -2753,7 +2844,13 @@ mod tests {
         let rig = rig().await;
         let session_id = rig
             .runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |state| {
@@ -2799,7 +2896,13 @@ mod tests {
         assert!(rig.runner.mark_lap().is_err(), "no ride, no lap");
         let session_id = rig
             .runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |state| {
@@ -2879,7 +2982,13 @@ mod tests {
     #[tokio::test]
     async fn the_recorder_retries_failed_writes_and_flushes_everything() {
         let storage = Arc::new(Storage::in_memory().unwrap());
-        let session = storage.start_session(None, "Flaky", 84.0).unwrap();
+        let session = storage
+            .start_session(
+                None,
+                "Flaky",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         let sink = Arc::new(FlakySink {
             inner: storage.clone(),
             remaining_failures: std::sync::Mutex::new(2),
@@ -2906,7 +3015,13 @@ mod tests {
     async fn silent_link_and_repeated_write_failures_trigger_reconnect() {
         let rig = rig().await;
         rig.runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |s| matches!(s, RunnerState::Running { .. })).await;
@@ -2931,7 +3046,13 @@ mod tests {
     async fn paused_recovery(failures: u32, refusal: u8) {
         let rig = rig().await;
         rig.runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |s| matches!(s, RunnerState::Running { .. })).await;
@@ -2991,7 +3112,13 @@ mod tests {
     async fn an_acknowledged_pause_never_reports_degraded() {
         let rig = rig().await;
         rig.runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |s| matches!(s, RunnerState::Running { .. })).await;
@@ -3052,7 +3179,13 @@ mod tests {
         fault.execute_batch("CREATE TRIGGER fail_samples BEFORE INSERT ON telemetry_samples BEGIN SELECT RAISE(FAIL, 'injected write failure'); END;").unwrap();
         let id = rig
             .runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |s| {
@@ -3101,7 +3234,13 @@ mod tests {
     #[tokio::test]
     async fn a_temporary_recording_failure_clears_after_all_samples_are_saved() {
         let storage = Arc::new(Storage::in_memory().unwrap());
-        let session = storage.start_session(None, "Retry", 84.0).unwrap();
+        let session = storage
+            .start_session(
+                None,
+                "Retry",
+                crate::distance::DistanceSettings::legacy(84.0),
+            )
+            .unwrap();
         let sink = Arc::new(FlakySink {
             inner: storage.clone(),
             remaining_failures: std::sync::Mutex::new(100),
@@ -3206,7 +3345,13 @@ mod tests {
         fault.execute_batch("CREATE TRIGGER fail_summary BEFORE UPDATE OF ended_at ON sessions BEGIN SELECT RAISE(FAIL, 'injected summary failure'); END;").unwrap();
         let id = rig
             .runner
-            .start_free_ride(None, 800, 84.0, rig.hub.clone(), rig.storage.clone())
+            .start_free_ride(
+                None,
+                800,
+                (&crate::domain::Profile::default()).into(),
+                rig.hub.clone(),
+                rig.storage.clone(),
+            )
             .await
             .unwrap();
         wait_for(&rig.runner, |s| matches!(s, RunnerState::Running { .. })).await;

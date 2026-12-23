@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::broadcast;
 
 use super::DeviceRole;
-use crate::domain::Telemetry;
+use crate::domain::{PowerMeasurement, Telemetry};
 
 /// A metric can come from the device the user picked, or from the best
 /// available one.
@@ -196,7 +196,9 @@ impl TelemetryFuser {
             let mut inner = self.lock();
             match reading {
                 Reading::Trainer(telemetry) => {
-                    inner.record(Metric::Power, role, telemetry.power_watts as f32, now_ms);
+                    if telemetry.power_measurement != PowerMeasurement::Missing {
+                        inner.record(Metric::Power, role, telemetry.power_watts as f32, now_ms);
+                    }
                     if let Some(cadence) = telemetry.cadence_rpm {
                         inner.record(Metric::Cadence, role, cadence, now_ms);
                     }
@@ -310,6 +312,14 @@ impl Inner {
                 speed_kph: self.trainer_speed_kph,
                 heart_rate_bpm: heart_rate.map(|(value, _)| value.round().clamp(0.0, 255.0) as u8),
                 target_power_watts: self.trainer_target_watts,
+                power_measurement: match power {
+                    Some((_, source)) if source.role == DeviceRole::Trainer => {
+                        PowerMeasurement::Trainer
+                    }
+                    Some(_) => PowerMeasurement::Meter,
+                    None => PowerMeasurement::Missing,
+                },
+                ..Telemetry::default()
             },
             sources: TelemetrySources {
                 power: power.map(|(_, source)| source),
@@ -337,6 +347,7 @@ mod tests {
             speed_kph: Some(30.0),
             heart_rate_bpm: hr,
             target_power_watts: Some(200),
+            ..Telemetry::default()
         })
     }
 

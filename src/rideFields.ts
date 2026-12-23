@@ -26,6 +26,7 @@ export type RideMetric =
   | "cadence"
   | "heartRate"
   | "speed"
+  | "trainerSpeed"
   | "wattsPerKilogram"
   | "ftpPercent"
   | "distance"
@@ -99,6 +100,7 @@ export type RideFieldContext = {
   intervalTotalSeconds: number | null;
   targetPowerWatts: number | null;
   distanceMeters: number;
+  virtualSpeedKph: number | null;
   profile: Profile;
 };
 
@@ -196,7 +198,14 @@ const sampledMetrics: SampledMetric[] = [
   },
   {
     metric: "speed",
-    label: "SPEED",
+    label: "VIRTUAL SPEED",
+    live: (context) => context.virtualSpeedKph,
+    sample: (sample) => sample.virtualSpeedKph ?? null,
+    format: (value, context) => formatSpeed(value, context.profile.distanceUnit),
+  },
+  {
+    metric: "trainerSpeed",
+    label: "TRAINER SPEED",
     live: (context) => context.telemetry.speedKph,
     sample: (sample) => sample.speedKph,
     format: (value, context) => formatSpeed(value, context.profile.distanceUnit),
@@ -347,7 +356,8 @@ export const rideMetricLabels: Record<RideMetric, string> = {
   power: "Power",
   cadence: "Cadence",
   heartRate: "Heart rate",
-  speed: "Speed",
+  speed: "Virtual speed",
+  trainerSpeed: "Trainer speed",
   wattsPerKilogram: "Watts per kilogram",
   ftpPercent: "Percent of FTP",
   distance: "Distance",
