@@ -19,6 +19,8 @@ Conventions:
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
 New indoor rides estimate flat-road speed and distance from your power and reference elevation.
 
 ### Added
