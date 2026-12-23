@@ -19,6 +19,22 @@ Conventions:
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+New indoor rides estimate flat-road speed and distance from your power and reference elevation.
+
+### Added
+
+- Set a reference elevation under **Settings → Training and distance** and add **Trainer Speed** under **Settings → Ride screens** to see it alongside **Virtual Speed**.
+
+### Changed
+
+- Virtual speed, saved distance, and FIT exports use the same measured-power model. Gear changes at the same power have no effect on virtual speed. Saved rides keep their original distance.
+
+### Fixed
+
+- The macOS release now builds on a supported GitHub runner.
+
 ## [0.7.0] - 2026-12-23
 
 New indoor rides estimate flat-road speed and distance from your power and reference elevation.
